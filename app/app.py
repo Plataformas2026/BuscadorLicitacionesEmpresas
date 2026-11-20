@@ -290,6 +290,7 @@ if not login():
 
 from db import obtener_cliente, obtener_encoder
 
+import alertas
 import directorio
 import estadisticas
 import estadisticas_interes
@@ -352,10 +353,11 @@ with col_logout:
 # TABS
 # ============================================================
 
-tab1, tab2, tab3, tab_interes, tab4, tab5 = st.tabs([
+tab1, tab2, tab3, tab_alertas, tab_interes, tab4, tab5 = st.tabs([
     "Buscador de Licitaciones",
     "Coincidencia Inteligente",
     "Directorio de Empresas",
+    "Alertas",
     "Estadísticas de interés",
     "Estadísticas de adjudicación",
     "Fiabilidad",
@@ -381,6 +383,14 @@ with tab2:
 with tab3:
 
     directorio.render_tab3(
+        supabase,
+        encoder,
+    )
+
+
+with tab_alertas:
+
+    alertas.render_tab_alertas(
         supabase,
         encoder,
     )
