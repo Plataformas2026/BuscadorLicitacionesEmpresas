@@ -527,7 +527,7 @@ def render_tab_alertas(supabase: Client, encoder):
     # El botón solo se muestra si no hay recomendaciones válidas de hoy (evita regenerarlas por accidente).
     if _recomendaciones_vigentes() is None:
         hueco = st.empty()
-        if hueco.button(f"Generar las {N_RECOMENDACIONES_HOY} recomendaciones de las publicadas esta semana",
+        if hueco.button(f"Generar las recomendaciones de las licitaciones publicadas esta semana",
                         key="alertas_generar_recomendaciones", use_container_width=True):
             hueco.empty()
             with st.spinner("Analizando las alertas de todas las empresas..."):
