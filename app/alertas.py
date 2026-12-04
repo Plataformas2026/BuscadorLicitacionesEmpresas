@@ -450,32 +450,7 @@ def _seccion_recomendaciones():
     rec = st.session_state.get("alertas_recomendaciones")
     if rec is None:
         return
-    if not rec["ok"]:
-        st.markdown(f"### Recomendaciones de la semana ({rec['fecha']})")
-        st.error(f"No se pudieron generar las recomendaciones: {rec['error']}")
-        if rec.get("detalle_error"):
-            with st.expander("Detalle técnico"):
-                st.code(rec["detalle_error"])
-        return
-    with st.expander(f"Recomendaciones de la semana ({rec['fecha']})", expanded=True):
-        for aviso in rec["avisos"]:
-            st.warning(aviso)
-        for i, r in enumerate(rec["recomendaciones"], start=1):
-            a = r["alerta"]
-            fila = a["fila"]
-            with st.container(border=True):
-                st.markdown(f"**{i}. Recomendar a {a['empresa']['nombre_empresa']}** · **{_fmt(r['puntuacion'])} pts**")
-                enlace = f" · [Ver convocatoria]({fila['url_oficial']})" if fila.get("url_oficial") else ""
-                st.markdown(f"{fila.get('titulo') or 'Sin título'}{enlace}")
-                st.caption(
-                    f"{fila.get('fuente_origen') or 'Fuente no especificada'} · {a['lugar']} · "
-                    f"Cierre: {fila.get('fecha_limite') or 'No especificada'}"
-                )
-                st.write(r["justificacion"])
-                for aviso in r["avisos"]:
-                    st.caption("⚠️ " + aviso)
-                _pedir_explicacion(a, "rec", {"puntuacion": r["puntuacion"], "justificacion": r["justificacion"],
-                                              "puntuacion_embeddings": _puntos(a)})
+
 
 
 # ------------------------------------------------------------------
