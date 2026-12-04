@@ -35,15 +35,26 @@ MEJORAS DE ESTA VERSIÓN (todas reutilizan la IA y las funciones de reranking_gr
   - Orden: de mayor a menor puntuación (= similitud coseno × 100, la misma escala que «Puntuación embeddings» de Coincidencia
     Inteligente).
 
+AJUSTES POSTERIORES:
+  - Las recomendaciones solo usan licitaciones PUBLICADAS EN LA SEMANA ACTUAL (lunes a domingo, por `fecha_publicacion`).
+  - Caché DIARIA: las recomendaciones generadas se guardan en memoria del servidor (st.cache_resource, compartidas entre sesiones)
+    y se reutilizan al volver a entrar. Antes de usarlas se comprueba que correspondan al día actual y a la semana actual; al día
+    siguiente (o la semana siguiente) dejan de valer y pueden generarse otras nuevas. Si el servidor se reinicia, se pierden.
+  - Mientras las recomendaciones válidas están visibles, el botón de generarlas no se muestra.
+  - Las recomendaciones y cada explicación van en paneles desplegables (st.expander; si la versión de Streamlit no admite
+    expanders anidados, las explicaciones de dentro del panel usan un <details> equivalente).
+
 El cálculo no se lanza solo al abrir la app (todas las pestañas se ejecutan en cada interacción): se pulsa «Buscar alertas»; el
 resultado se cachea 30 min y, una vez calculado, el desplegable de empresa filtra al instante.
 """
+import html
 import json
 import os
 import time
-from datetime import date
+from datetime import date, timedelta
 
 import streamlit as st
+from streamlit.errors import StreamlitAPIException
 from supabase import Client
 
 import matching
@@ -179,6 +190,54 @@ def _resultado_alertas(supabase: Client, empresas: list, indice: dict) -> dict:
 
 
 # ------------------------------------------------------------------
+# Semana actual y caché diaria de las recomendaciones
+# ------------------------------------------------------------------
+def _semana_actual(hoy: date) -> tuple:
+    """(lunes, domingo) de la semana de `hoy`."""
+    lunes = hoy - timedelta(days=hoy.weekday())
+    return lunes, lunes + timedelta(days=6)
+
+
+def _publicadas_en_semana(alertas: list, hoy: date) -> list:
+    """Solo las alertas cuya licitación se publicó entre el lunes y el domingo de la semana actual."""
+    desde, hasta = (d.isoformat() for d in _semana_actual(hoy))
+    return [a for a in alertas if desde <= str(a["fila"].get("fecha_publicacion") or "")[:10] <= hasta]
+
+
+@st.cache_resource(show_spinner=False)
+def _almacen_recomendaciones() -> dict:
+    """Caché del servidor (compartida por todas las sesiones): {'rec': recomendaciones generadas}."""
+    return {}
+
+
+def _vigente(rec, hoy: date) -> bool:
+    """¿Son estas recomendaciones correctas, del día de hoy y de la semana de publicación actual?"""
+    desde, hasta = (d.isoformat() for d in _semana_actual(hoy))
+    return bool(
+        rec and rec.get("ok") and rec.get("fecha") == hoy.isoformat()
+        and rec.get("semana_desde") == desde and rec.get("semana_hasta") == hasta
+    )
+
+
+def _recomendaciones_vigentes():
+    """
+    Las recomendaciones de hoy (de la sesión o, si se vuelve a entrar, de la caché diaria) o None. Se comprueba siempre que
+    correspondan al día y a la semana actuales antes de reutilizarlas; las caducadas se descartan.
+    """
+    hoy = date.today()
+    en_sesion = st.session_state.get("alertas_recomendaciones")
+    if _vigente(en_sesion, hoy):
+        return en_sesion
+    guardada = _almacen_recomendaciones().get("rec")
+    if _vigente(guardada, hoy):
+        st.session_state["alertas_recomendaciones"] = guardada
+        return guardada
+    if en_sesion is not None and en_sesion.get("ok"):          # caducada (otro día u otra semana): se descarta
+        st.session_state.pop("alertas_recomendaciones", None)
+    return None
+
+
+# ------------------------------------------------------------------
 # Recomendaciones de hoy (IA: reranking_groq)
 # ------------------------------------------------------------------
 def _muestra_equilibrada(alertas: list, k: int) -> list:
@@ -285,19 +344,27 @@ def _validar_recomendaciones(datos, validos: dict, n: int) -> tuple:
     return recomendaciones[:n], avisos
 
 
-def generar_recomendaciones(alertas: list, n: int = N_RECOMENDACIONES_HOY, cfg: dict = None, cliente=None, dormir=None) -> dict:
+def generar_recomendaciones(alertas: list, n: int = N_RECOMENDACIONES_HOY, cfg: dict = None, cliente=None, dormir=None,
+                            hoy: date = None) -> dict:
     """
-    Las `n` mejores parejas licitación-empresa de las alertas de TODAS las empresas, elegidas por la IA (UNA petición a Groq con
+    Las `n` mejores parejas licitación-empresa de las alertas de TODAS las empresas publicadas esta semana, elegidas por la IA (UNA petición a Groq con
     reranking_groq.llamar_groq). NUNCA lanza excepciones: devuelve siempre un dict con `ok`; si falla, `error` y `detalle_error`.
     """
     cfg = cfg or reranking_groq.configuracion()
+    hoy = hoy or date.today()
+    desde, hasta = _semana_actual(hoy)
     res = {"ok": False, "error": None, "detalle_error": None, "modelo": cfg["modelo"], "recomendaciones": [], "avisos": [],
-           "n_parejas": len(alertas or []), "fecha": date.today().isoformat()}
+           "n_parejas": len(alertas or []), "fecha": hoy.isoformat(),
+           "semana_desde": desde.isoformat(), "semana_hasta": hasta.isoformat()}
     try:
         if not cfg.get("api_key"):
             raise reranking_groq.ErrorGroq("Falta GROQ_API_KEY: configúrala para activar las recomendaciones con IA.")
         if not alertas:
             raise reranking_groq.ErrorGroq("No hay alertas de alta relevancia sobre las que recomendar.")
+        alertas = _publicadas_en_semana(alertas, hoy)
+        if not alertas:
+            raise reranking_groq.ErrorGroq(
+                f"No hay alertas de alta relevancia publicadas esta semana (del {desde.isoformat()} al {hasta.isoformat()}).")
         limite = cfg["max_entrada"]
         if cfg["tpm"]:
             limite = min(limite, cfg["tpm"] - cfg["max_salida"] - 200)
@@ -341,55 +408,74 @@ def generar_recomendaciones(alertas: list, n: int = N_RECOMENDACIONES_HOY, cfg: 
 # ------------------------------------------------------------------
 # Explicación bajo demanda (IA: reranking_groq.ampliar_explicacion)
 # ------------------------------------------------------------------
+def _desplegable_explicacion(alerta: dict, texto: str, abierto: bool):
+    """La explicación en un panel desplegable (expandir/contraer sin salir de la página)."""
+    titulo = f"Por qué encaja con {alerta['empresa']['nombre_empresa']}"
+    try:
+        caja = st.expander(titulo, expanded=abierto)
+    except StreamlitAPIException:            # Streamlit sin expanders anidados (estamos dentro del panel de recomendaciones)
+        caja = None
+    if caja is not None:
+        with caja:
+            st.markdown(texto)
+    else:
+        st.markdown(
+            f"<details{' open' if abierto else ''}><summary><b>{html.escape(titulo)}</b></summary>\n\n"
+            f"{html.escape(texto, quote=False)}\n\n</details>",
+            unsafe_allow_html=True,
+        )
+
+
 def _pedir_explicacion(alerta: dict, contexto: str, valoracion: dict = None):
-    """Botón «Pedir explicación» de una pareja licitación-empresa y, debajo, la explicación si ya se ha pedido."""
+    """Botón «Pedir explicación» de una pareja licitación-empresa y, debajo, la explicación (desplegable) si ya se ha pedido."""
     explicaciones = st.session_state.setdefault("alertas_explicaciones", {})
     clave = _clave_par(alerta)
+    recien = False
     if st.button("Pedir explicación", key=f"alertas_exp_{contexto}_{clave}", use_container_width=True):
         with st.spinner("La IA está redactando la explicación..."):
             posicion = {"puntuacion_embeddings": _puntos(alerta), "origen": "alerta por similitud de embeddings"}
             explicaciones[clave] = reranking_groq.ampliar_explicacion(
                 alerta["fila"], alerta["empresa"], posicion,
                 valoracion or {"puntuacion_embeddings": _puntos(alerta)}, cliente=_cliente_ia)
+        recien = True
     if clave in explicaciones:
         texto, error = explicaciones[clave]
         if error:
             st.error(f"No se pudo generar la explicación: {error}")
         else:
-            with st.container(border=True):
-                st.markdown(f"**Por qué encaja con {alerta['empresa']['nombre_empresa']}**")
-                st.markdown(texto)
+            _desplegable_explicacion(alerta, texto, abierto=recien)
 
 
 def _seccion_recomendaciones():
     rec = st.session_state.get("alertas_recomendaciones")
     if rec is None:
         return
-    st.markdown(f"### Recomendaciones de hoy ({rec['fecha']})")
     if not rec["ok"]:
+        st.markdown(f"### Recomendaciones de hoy ({rec['fecha']})")
         st.error(f"No se pudieron generar las recomendaciones: {rec['error']}")
         if rec.get("detalle_error"):
             with st.expander("Detalle técnico"):
                 st.code(rec["detalle_error"])
         return
-    for aviso in rec["avisos"]:
-        st.warning(aviso)
-    for i, r in enumerate(rec["recomendaciones"], start=1):
-        a = r["alerta"]
-        fila = a["fila"]
-        with st.container(border=True):
-            st.markdown(f"**{i}. Recomendar a {a['empresa']['nombre_empresa']}** · **{_fmt(r['puntuacion'])} pts**")
-            enlace = f" · [Ver convocatoria]({fila['url_oficial']})" if fila.get("url_oficial") else ""
-            st.markdown(f"{fila.get('titulo') or 'Sin título'}{enlace}")
-            st.caption(
-                f"{fila.get('fuente_origen') or 'Fuente no especificada'} · {a['lugar']} · "
-                f"Cierre: {fila.get('fecha_limite') or 'No especificada'}"
-            )
-            st.write(r["justificacion"])
-            for aviso in r["avisos"]:
-                st.caption("⚠️ " + aviso)
-            _pedir_explicacion(a, "rec", {"puntuacion": r["puntuacion"], "justificacion": r["justificacion"],
-                                          "puntuacion_embeddings": _puntos(a)})
+    with st.expander(f"Recomendaciones de hoy ({rec['fecha']})", expanded=True):
+        for aviso in rec["avisos"]:
+            st.warning(aviso)
+        for i, r in enumerate(rec["recomendaciones"], start=1):
+            a = r["alerta"]
+            fila = a["fila"]
+            with st.container(border=True):
+                st.markdown(f"**{i}. Recomendar a {a['empresa']['nombre_empresa']}** · **{_fmt(r['puntuacion'])} pts**")
+                enlace = f" · [Ver convocatoria]({fila['url_oficial']})" if fila.get("url_oficial") else ""
+                st.markdown(f"{fila.get('titulo') or 'Sin título'}{enlace}")
+                st.caption(
+                    f"{fila.get('fuente_origen') or 'Fuente no especificada'} · {a['lugar']} · "
+                    f"Cierre: {fila.get('fecha_limite') or 'No especificada'}"
+                )
+                st.write(r["justificacion"])
+                for aviso in r["avisos"]:
+                    st.caption("⚠️ " + aviso)
+                _pedir_explicacion(a, "rec", {"puntuacion": r["puntuacion"], "justificacion": r["justificacion"],
+                                              "puntuacion_embeddings": _puntos(a)})
 
 
 # ------------------------------------------------------------------
@@ -414,19 +500,19 @@ def _tabla_con_botones(alertas: list):
             clave = _clave_par(a)
             explicaciones = st.session_state.setdefault("alertas_explicaciones", {})
             pedir = st.button("Pedir explicación", key=f"alertas_exp_tabla_{clave}", use_container_width=True)
+        recien = False
         if pedir:
             with st.spinner("La IA está redactando la explicación..."):
                 explicaciones[clave] = reranking_groq.ampliar_explicacion(
                     fila, a["empresa"], {"puntuacion_embeddings": _puntos(a), "origen": "alerta por similitud de embeddings"},
                     {"puntuacion_embeddings": _puntos(a)}, cliente=_cliente_ia)
+            recien = True
         if clave in explicaciones:
             texto, error = explicaciones[clave]
             if error:
                 st.error(f"No se pudo generar la explicación: {error}")
             else:
-                with st.container(border=True):
-                    st.markdown(f"**Por qué encaja con {a['empresa']['nombre_empresa']}**")
-                    st.markdown(texto)
+                _desplegable_explicacion(a, texto, abierto=recien)
 
 
 def render_tab_alertas(supabase: Client, encoder):
@@ -438,11 +524,18 @@ def render_tab_alertas(supabase: Client, encoder):
         st.error(str(error))
         return
 
-    if st.button(f"Generar las {N_RECOMENDACIONES_HOY} recomendaciones de hoy", key="alertas_generar_recomendaciones",
-                 use_container_width=True):
-        with st.spinner("Analizando las alertas de todas las empresas..."):
-            resultado = _resultado_alertas(supabase, empresas, indice)
-            st.session_state["alertas_recomendaciones"] = generar_recomendaciones(resultado["alertas"])
+    # El botón solo se muestra si no hay recomendaciones válidas de hoy (evita regenerarlas por accidente).
+    if _recomendaciones_vigentes() is None:
+        hueco = st.empty()
+        if hueco.button(f"Generar las {N_RECOMENDACIONES_HOY} recomendaciones de las publicadas esta semana",
+                        key="alertas_generar_recomendaciones", use_container_width=True):
+            hueco.empty()
+            with st.spinner("Analizando las alertas de todas las empresas..."):
+                resultado = _resultado_alertas(supabase, empresas, indice)
+                rec = generar_recomendaciones(resultado["alertas"])
+                st.session_state["alertas_recomendaciones"] = rec
+                if rec["ok"]:
+                    _almacen_recomendaciones()["rec"] = rec          # caché diaria: se reutiliza al volver a entrar
 
     st.caption(
         "Licitaciones vigentes con alta probabilidad de interesar a alguna empresa, según la similitud entre sus embeddings "
