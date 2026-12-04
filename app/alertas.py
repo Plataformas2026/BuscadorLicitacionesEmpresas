@@ -451,13 +451,13 @@ def _seccion_recomendaciones():
     if rec is None:
         return
     if not rec["ok"]:
-        st.markdown(f"### Recomendaciones de hoy ({rec['fecha']})")
+        st.markdown(f"### Recomendaciones de la semana ({rec['fecha']})")
         st.error(f"No se pudieron generar las recomendaciones: {rec['error']}")
         if rec.get("detalle_error"):
             with st.expander("Detalle técnico"):
                 st.code(rec["detalle_error"])
         return
-    with st.expander(f"Recomendaciones de hoy ({rec['fecha']})", expanded=True):
+    with st.expander(f"Recomendaciones de la semana ({rec['fecha']})", expanded=True):
         for aviso in rec["avisos"]:
             st.warning(aviso)
         for i, r in enumerate(rec["recomendaciones"], start=1):
@@ -537,10 +537,7 @@ def render_tab_alertas(supabase: Client, encoder):
                 if rec["ok"]:
                     _almacen_recomendaciones()["rec"] = rec          # caché diaria: se reutiliza al volver a entrar
 
-    st.caption(
-        "Licitaciones vigentes con alta probabilidad de interesar a alguna empresa, según la similitud entre sus embeddings "
-        f"(umbral conservador: {UMBRAL_SIMILITUD:.2f}). Pocas alertas, de alta relevancia."
-    )
+   
 
     _seccion_recomendaciones()
 
