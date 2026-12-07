@@ -94,3 +94,220 @@ def _trozos(claves: list) -> list:
     for clave in claves:
         if actual and largo + len(clave) + 3 > MAX_CARACTERES_POR_CONSULTA:
             lotes.append(actual)
+            actual, largo = [], 0
+        actual.append(clave)
+        largo += len(clave) + 3
+    if actual:
+        lotes.append(actual)
+    return lotes
+
+
+def _filas_de_licitaciones(supabase: Client, codigos: list) -> dict:
+    """{codigo_unico: fila} con las mismas columnas que la primera pestaña."""
+    filas = {}
+    for lote in _trozos(codigos):
+        respuesta = supabase.table("licitaciones_internacionales").select(COLUMNAS_LISTADO).in_("codigo_unico", lote).execute()
+        for f in respuesta.data or []:
+            filas[f["codigo_unico"]] = f
+    return filas
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _calcular_alertas(_supabase: Client, _empresas: list, _matriz, huella: str, hoy: str) -> dict:
+    """
+    {'alertas': [dict por par empresa-licitación, de más a menos similar], 'errores': nº de empresas cuya consulta falló}.
+    `huella` (datos de las empresas) y `hoy` solo sirven de clave de caché.
+    """
+    pares, errores = [], 0
+    for empresa, vector in zip(_empresas, _matriz):
+        try:
+            respuesta = _supabase.rpc(RPC_LICITACIONES, {
+                "query_embedding": [float(x) for x in vector],
+                "match_threshold": UMBRAL_SIMILITUD,
+                "match_count": MAX_LICITACIONES_POR_EMPRESA,
+            }).execute()
+        except Exception:  # noqa: BLE001 - una empresa que falla no tumba el resto
+            errores += 1
+            continue
+        for orden, r in enumerate(respuesta.data or []):
+            if r.get("codigo_unico"):
+                pares.append((empresa, r["codigo_unico"], r.get("similarity"), orden))
+
+    filas = _filas_de_licitaciones(_supabase, sorted({p[1] for p in pares})) if pares else {}
+
+    candidatos = []
+    for empresa, codigo, similitud, orden in pares:
+        fila = filas.get(codigo)
+        if not fila or fila.get("visto"):                                    # las «Vistas» no se muestran (como en el buscador)
+            continue
+        if fila.get("fecha_limite") and fila["fecha_limite"] < hoy:          # sin fecha de cierre = vigente; cerradas fuera
+            continue
+        lugar = _lugar(fila)
+        if lugar != "No especificado" and reranking_groq.mencion_en_descartados(lugar, empresa.get("zonas_descartadas")):
+            continue                                                         # país expresamente descartado por la empresa
+        candidatos.append({"empresa": empresa, "fila": fila, "lugar": lugar, "similitud": similitud, "orden": orden})
+
+    # Cada licitación solo cuenta en las empresas que mejor encajan con ella.
+    por_licitacion = {}
+    for c in candidatos:
+        por_licitacion.setdefault(c["fila"]["codigo_unico"], []).append(c)
+    alertas = []
+    for lista in por_licitacion.values():
+        lista.sort(key=lambda c: (-(c["similitud"] if c["similitud"] is not None else 0.0), c["orden"]))
+        alertas.extend(lista[:MAX_EMPRESAS_POR_LICITACION])
+    alertas.sort(key=lambda c: (-(c["similitud"] if c["similitud"] is not None else 0.0), c["empresa"]["nombre_empresa"]))
+    return {"alertas": alertas, "errores": errores}
+
+
+def _puntos(alerta: dict):
+    """Puntuación 0-100 (similitud coseno × 100, un decimal), o None si la RPC no devolvió la similitud."""
+    sim = alerta.get("similitud")
+    return round(float(sim) * 100, 1) if sim is not None else None
+
+
+def _ordenar_por_puntuacion(alertas: list) -> list:
+    """De mayor a menor puntuación (las que no tienen puntuación, al final; empates por empresa)."""
+    return sorted(alertas, key=lambda a: (_puntos(a) is None, -(_puntos(a) or 0.0), a["empresa"]["nombre_empresa"]))
+
+
+def _clave_par(alerta: dict) -> str:
+    return f"{alerta['fila']['codigo_unico']}|{alerta['empresa']['numero_interno']}"
+
+
+def _fmt(valor) -> str:
+    return "—" if valor is None else f"{valor:.1f}".rstrip("0").rstrip(".")
+
+
+def _resultado_alertas(supabase: Client, empresas: list, indice: dict) -> dict:
+    """Calcula (o recupera de la caché de 30 min) las alertas de todas las empresas y las deja en la sesión."""
+    huella = "|".join(f"{e['clave_empresa']}:{e['fecha_actualizacion']}" for e in empresas)
+    resultado = _calcular_alertas(supabase, empresas, indice["matriz"], huella, date.today().isoformat())
+    st.session_state["alertas_resultado"] = resultado
+    return resultado
+
+
+def _desplegable_explicacion(alerta: dict, texto: str, abierto: bool):
+    """La explicación en un panel desplegable."""
+    titulo = f"Por qué encaja con {alerta['empresa']['nombre_empresa']}"
+    try:
+        caja = st.expander(titulo, expanded=abierto)
+    except StreamlitAPIException:
+        caja = None
+    if caja is not None:
+        with caja:
+            st.markdown(texto)
+    else:
+        st.markdown(
+            f"<details{' open' if abierto else ''}><summary><b>{html.escape(titulo)}</b></summary>\n\n"
+            f"{html.escape(texto, quote=False)}\n\n</details>",
+            unsafe_allow_html=True,
+        )
+
+
+def _pedir_explicacion(alerta: dict, contexto: str, valoracion: dict = None):
+    """Botón «Pedir explicación» de una pareja licitación-empresa y, debajo, la explicación (desplegable) si ya se ha pedido."""
+    explicaciones = st.session_state.setdefault("alertas_explicaciones", {})
+    clave = _clave_par(alerta)
+    recien = False
+    if st.button("Pedir explicación", key=f"alertas_exp_{contexto}_{clave}", use_container_width=True):
+        with st.spinner("La IA está redactando la explicación..."):
+            posicion = {"puntuacion_embeddings": _puntos(alerta), "origen": "alerta por similitud de embeddings"}
+            explicaciones[clave] = reranking_groq.ampliar_explicacion(
+                alerta["fila"], alerta["empresa"], posicion,
+                valoracion or {"puntuacion_embeddings": _puntos(alerta)}, cliente=_cliente_ia)
+        recien = True
+    if clave in explicaciones:
+        texto, error = explicaciones[clave]
+        if error:
+            st.error(f"No se pudo generar la explicación: {error}")
+        else:
+            _desplegable_explicacion(alerta, texto, abierto=recien)
+
+
+# ------------------------------------------------------------------
+# Tabla de resultados (con botón «Pedir explicación» por fila)
+# ------------------------------------------------------------------
+def _tabla_con_botones(alertas: list):
+    cabecera = st.columns(ANCHOS_TABLA)
+    for col, texto in zip(cabecera, ["Empresa", "Título", "Fuente", "Lugar", "Publicación", "Cierre", "Enlace", "Puntuación", ""]):
+        col.markdown(f"**{texto}**")
+    for a in alertas:
+        fila = a["fila"]
+        celdas = st.columns(ANCHOS_TABLA)
+        celdas[0].write(a["empresa"]["nombre_empresa"])
+        celdas[1].write(fila.get("titulo") or "Sin título")
+        celdas[2].write(fila.get("fuente_origen") or "No especificada")
+        celdas[3].write(a["lugar"])
+        celdas[4].write(fila.get("fecha_publicacion") or "No especificada")
+        celdas[5].write(fila.get("fecha_limite") or "No especificada")
+        celdas[6].markdown(f"[Ver convocatoria]({fila['url_oficial']})" if fila.get("url_oficial") else "")
+        celdas[7].write(_fmt(_puntos(a)))
+        with celdas[8]:
+            clave = _clave_par(a)
+            explicaciones = st.session_state.setdefault("alertas_explicaciones", {})
+            pedir = st.button("Pedir explicación", key=f"alertas_exp_tabla_{clave}", use_container_width=True)
+        recien = False
+        if pedir:
+            with st.spinner("La IA está redactando la explicación..."):
+                explicaciones[clave] = reranking_groq.ampliar_explicacion(
+                    fila, a["empresa"], {"puntuacion_embeddings": _puntos(a), "origen": "alerta por similitud de embeddings"},
+                    {"puntuacion_embeddings": _puntos(a)}, cliente=_cliente_ia)
+            recien = True
+        if clave in explicaciones:
+            texto, error = explicaciones[clave]
+            if error:
+                st.error(f"No se pudo generar la explicación: {error}")
+            else:
+                _desplegable_explicacion(a, texto, abierto=recien)
+
+
+def render_tab_alertas(supabase: Client, encoder):
+    st.subheader("Alertas")
+
+    try:
+        empresas, indice = matching._base_empresas(supabase, encoder)
+    except ValueError as error:
+        st.error(str(error))
+        return
+
+    nombres = sorted({e["nombre_empresa"] for e in empresas}, key=str.casefold)
+    filtro = st.selectbox("Empresa", [TODAS] + nombres, key="alertas_filtro_empresa")
+
+    if st.button("Buscar alertas", key="alertas_buscar", use_container_width=True):
+        with st.spinner("Buscando licitaciones relevantes para cada empresa..."):
+            _resultado_alertas(supabase, empresas, indice)
+
+    resultado = st.session_state.get("alertas_resultado")
+    if resultado is None:
+        st.info("Pulsa **Buscar alertas** para calcularlas.")
+        return
+
+    if resultado["errores"]:
+        st.warning(
+            f"No se pudo consultar a {resultado['errores']} empresa(s); "
+            "sus alertas pueden faltar."
+        )
+
+    alertas = _ordenar_por_puntuacion(
+        [
+            a for a in resultado["alertas"]
+            if filtro == TODAS
+            or a["empresa"]["nombre_empresa"] == filtro
+        ]
+    )
+
+    if not alertas:
+        st.info(
+            "No hay alertas de alta relevancia"
+            + (
+                "."
+                if filtro == TODAS
+                else f" para {filtro}."
+            )
+        )
+        return
+
+    st.success(
+        f"{len(alertas)} alerta(s), de mayor a menor puntuación."
+    )
+    _tabla_con_botones(alertas)
