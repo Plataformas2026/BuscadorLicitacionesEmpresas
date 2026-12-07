@@ -227,11 +227,68 @@ def _pedir_explicacion(alerta: dict, contexto: str, valoracion: dict = None):
 # ------------------------------------------------------------------
 # Tabla de resultados (con botón «Pedir explicación» por fila)
 # ------------------------------------------------------------------
+def _clave_orden(alerta: dict, campo: str):
+    """Devuelve un valor estable para ordenar una alerta por la columna elegida."""
+    fila = alerta["fila"]
+    if campo == "Empresa":
+        valor = alerta["empresa"].get("nombre_empresa")
+    elif campo == "Título":
+        valor = fila.get("titulo")
+    elif campo == "Fuente":
+        valor = fila.get("fuente_origen")
+    elif campo == "Lugar":
+        valor = alerta.get("lugar")
+    elif campo == "Publicación":
+        valor = fila.get("fecha_publicacion")
+    elif campo == "Cierre":
+        valor = fila.get("fecha_limite")
+    elif campo == "Puntuación":
+        valor = _puntos(alerta)
+        return (valor is None, float(valor or 0))
+    else:
+        valor = ""
+
+    texto = str(valor or "").strip()
+    # Las fechas suelen venir en formato ISO (AAAA-MM-DD), que se ordena correctamente
+    # como texto. Los valores vacíos quedan al final en orden ascendente.
+    return (not bool(texto), texto.casefold())
+
+
 def _tabla_con_botones(alertas: list):
+    columnas = ["Empresa", "Título", "Fuente", "Lugar", "Publicación", "Cierre", "Enlace", "Puntuación", ""]
+    campos_ordenables = {"Empresa", "Título", "Fuente", "Lugar", "Publicación", "Cierre", "Puntuación"}
+    campo_actual = st.session_state.get("alertas_orden_campo", "Puntuación")
+    descendente = st.session_state.get("alertas_orden_desc", True)
+
     cabecera = st.columns(ANCHOS_TABLA)
-    for col, texto in zip(cabecera, ["Empresa", "Título", "Fuente", "Lugar", "Publicación", "Cierre", "Enlace", "Puntuación", ""]):
-        col.markdown(f"**{texto}**")
-    for a in alertas:
+    for col, texto in zip(cabecera, columnas):
+        if texto in campos_ordenables:
+            flecha = (" ▼" if descendente else " ▲") if texto == campo_actual else ""
+            if col.button(f"{texto}{flecha}", key=f"alertas_orden_{texto}", use_container_width=True):
+                if campo_actual == texto:
+                    descendente = not descendente
+                else:
+                    campo_actual = texto
+                    # Por defecto, fechas y puntuación muestran primero los valores más recientes/altos.
+                    descendente = texto in {"Publicación", "Cierre", "Puntuación"}
+                st.session_state["alertas_orden_campo"] = campo_actual
+                st.session_state["alertas_orden_desc"] = descendente
+                campo_actual = st.session_state["alertas_orden_campo"]
+                descendente = st.session_state["alertas_orden_desc"]
+        else:
+            col.markdown(f"**{texto}**")
+
+    alertas_ordenadas = sorted(
+        alertas,
+        key=lambda alerta: _clave_orden(alerta, campo_actual),
+        reverse=descendente,
+    )
+    # Conservar los valores vacíos al final también cuando el orden es descendente.
+    con_valor = [a for a in alertas_ordenadas if _clave_orden(a, campo_actual)[0] is False]
+    sin_valor = [a for a in alertas_ordenadas if _clave_orden(a, campo_actual)[0] is True]
+    alertas_ordenadas = con_valor + sin_valor
+
+    for a in alertas_ordenadas:
         fila = a["fila"]
         celdas = st.columns(ANCHOS_TABLA)
         celdas[0].write(a["empresa"]["nombre_empresa"])
