@@ -260,23 +260,46 @@ def _tabla_con_botones(alertas: list):
     campo_actual = st.session_state.get("alertas_orden_campo", "Puntuación")
     descendente = st.session_state.get("alertas_orden_desc", True)
 
-    cabecera = st.columns(ANCHOS_TABLA)
-    for col, texto in zip(cabecera, columnas):
-        if texto in campos_ordenables:
-            flecha = (" ▼" if descendente else " ▲") if texto == campo_actual else ""
-            if col.button(f"{texto}{flecha}", key=f"alertas_orden_{texto}", use_container_width=True):
-                if campo_actual == texto:
-                    descendente = not descendente
-                else:
-                    campo_actual = texto
-                    # Por defecto, fechas y puntuación muestran primero los valores más recientes/altos.
-                    descendente = texto in {"Publicación", "Cierre", "Puntuación"}
-                st.session_state["alertas_orden_campo"] = campo_actual
-                st.session_state["alertas_orden_desc"] = descendente
-                campo_actual = st.session_state["alertas_orden_campo"]
-                descendente = st.session_state["alertas_orden_desc"]
-        else:
-            col.markdown(f"**{texto}**")
+    # Estilo discreto aplicado solo a los botones de los encabezados de esta tabla.
+    st.markdown(
+        """
+        <style>
+        .st-key-alertas-tabla-cabecera button {
+            background-color: #f0f2f4 !important;
+            color: #343a40 !important;
+            border: 1px solid #d9dde2 !important;
+            box-shadow: none !important;
+        }
+        .st-key-alertas-tabla-cabecera button:hover {
+            background-color: #e4e7eb !important;
+            border-color: #c5cbd2 !important;
+            color: #212529 !important;
+        }
+        .st-key-alertas-tabla-cabecera button:focus:not(:active) {
+            box-shadow: 0 0 0 1px #b8bec6 !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    with st.container(key="alertas-tabla-cabecera"):
+        cabecera = st.columns(ANCHOS_TABLA)
+        for col, texto in zip(cabecera, columnas):
+            if texto in campos_ordenables:
+                flecha = (" ▼" if descendente else " ▲") if texto == campo_actual else ""
+                if col.button(f"{texto}{flecha}", key=f"alertas_orden_{texto}", use_container_width=True):
+                    if campo_actual == texto:
+                        descendente = not descendente
+                    else:
+                        campo_actual = texto
+                        # Por defecto, fechas y puntuación muestran primero los valores más recientes/altos.
+                        descendente = texto in {"Publicación", "Cierre", "Puntuación"}
+                    st.session_state["alertas_orden_campo"] = campo_actual
+                    st.session_state["alertas_orden_desc"] = descendente
+                    campo_actual = st.session_state["alertas_orden_campo"]
+                    descendente = st.session_state["alertas_orden_desc"]
+            else:
+                col.markdown(f"**{texto}**")
 
     alertas_ordenadas = sorted(
         alertas,
